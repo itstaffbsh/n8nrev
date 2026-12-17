@@ -1,0 +1,13 @@
+node_modules/
+.next/
+out/
+build/
+*.tsbuildinfo
+next-env.d.ts
+# Embedded PostgreSQL data (local database)
+.data/
+.env
+.env.local
+.env.*.local
+npm-debug.log*
+.DS_Store

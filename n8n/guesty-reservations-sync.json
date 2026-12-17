@@ -1,0 +1,681 @@
+[
+  {
+    "id": "guestyProbe00001",
+    "name": "Guesty → Dashboard: reservations sync (test)",
+    "active": false,
+    "settings": {
+      "executionOrder": "v1",
+      "saveManualExecutions": true
+    },
+    "nodes": [
+      {
+        "id": "n-sticky",
+        "name": "About this workflow",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -40,
+          -540
+        ],
+        "parameters": {
+          "content": "## Guesty → Villa dashboard (test)\nLoads Guesty reservations for the stay dates set in **Settings** (now 1–30 Nov 2026; 8 Dec 2026 was synced before) into the dashboard database. Run it with **Execute workflow**.\n\n1. **Guesty: all listings** – every listing (supply for occupancy).\n2. **Find reservations (v3)** – by check-in date, from 60 days before the window. Guesty times out if one search filters check-in *and* check-out.\n3. **Long stays (v1)** – stays longer than 60 nights that end after the window starts (they can start before step 2's range), searched in one-month check-out windows because one big search can time out.\n4. **Keep stays in the window** – confirmed / cancelled bookings whose stay overlaps the window.\n5. **Reservation details (v1)** – revenue, guest country, booking dates, 100 IDs per call. Reservations on deactivated listings are fetched one by one.\n6. **Guesty: calendar** – every listing's calendar for the window, to find blocked nights (manual, owner, iCal, …).\n7. **Map to dashboard rows** – revenue = money.fareAccommodationAdjusted (accommodation after discounts, no taxes or fees). Owner stays are not sales: their nights become blocked nights.\n8. **Save to dashboard DB** – one transaction; rows tagged `guesty`; blocked nights replaced for the window; the run is logged in sync_runs with the dates it covered.\n\nOccupancy follows Guesty's rule: booked nights ÷ bookable nights, and blocked nights are not bookable.\n\nThe dashboard uses Guesty numbers only when the selected date range is inside a synced window; other dates stay on dummy data.\n⚠️ Guesty retires GET /v1/reservations on 1 March 2027 – steps 3 and 5 must move to the v3 API before then.",
+          "height": 480,
+          "width": 900
+        }
+      },
+      {
+        "id": "n-trigger",
+        "name": "Run manually",
+        "type": "n8n-nodes-base.manualTrigger",
+        "typeVersion": 1,
+        "position": [
+          0,
+          0
+        ],
+        "parameters": {}
+      },
+      {
+        "id": "n-settings",
+        "name": "Settings",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          220,
+          0
+        ],
+        "parameters": {
+          "jsCode": "// ── Settings ─────────────────────────────────────────────────────────────\n// Stay dates to load from Guesty (inclusive, property-local dates).\n// First test: 8 Dec 2026 (one day). Now: November 2026.\nconst COVERAGE_FROM = '2026-11-01'\nconst COVERAGE_TO = '2026-11-30'\n\n// Stays that checked in up to this many days before COVERAGE_FROM and are still in the\n// villa are included. Guesty times out when a search filters check-in AND check-out, so\n// the workflow searches by check-in date only and keeps the stays that overlap the window.\nconst LOOKBACK_DAYS = 60\n// ─────────────────────────────────────────────────────────────────────────\n\nconst isDate = (s) => /^\\d{4}-\\d{2}-\\d{2}$/.test(s) && !Number.isNaN(Date.parse(s + 'T00:00:00Z'))\nif (!isDate(COVERAGE_FROM) || !isDate(COVERAGE_TO) || COVERAGE_TO < COVERAGE_FROM) {\n  throw new Error('COVERAGE_FROM and COVERAGE_TO must be dates (YYYY-MM-DD), with COVERAGE_TO on or after COVERAGE_FROM')\n}\nconst addDays = (iso, n) => {\n  const d = new Date(iso + 'T00:00:00Z')\n  d.setUTCDate(d.getUTCDate() + n)\n  return d.toISOString().slice(0, 10)\n}\n\nreturn [\n  {\n    json: {\n      coverageFrom: COVERAGE_FROM,\n      coverageTo: COVERAGE_TO,\n      lookbackDays: LOOKBACK_DAYS,\n      searchCheckInFrom: addDays(COVERAGE_FROM, -LOOKBACK_DAYS),\n      startedAt: new Date().toISOString(),\n    },\n  },\n]\n"
+        }
+      },
+      {
+        "id": "n-listings",
+        "name": "Guesty: all listings",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          440,
+          0
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000,
+        "credentials": {
+          "oAuth2Api": {
+            "id": "SqCYIrjOlnQHzF0u",
+            "name": "Guesty API"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "https://open-api.guesty.com/v1/listings",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "oAuth2Api",
+          "sendQuery": true,
+          "queryParameters": {
+            "parameters": [
+              {
+                "name": "limit",
+                "value": "100"
+              },
+              {
+                "name": "fields",
+                "value": "_id title nickname bedrooms address active isListed createdAt timezone prices.currency isTest"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 120000,
+            "pagination": {
+              "pagination": {
+                "paginationMode": "updateAParameterInEachRequest",
+                "parameters": {
+                  "parameters": [
+                    {
+                      "type": "qs",
+                      "name": "skip",
+                      "value": "={{ $pageCount * 100 }}"
+                    }
+                  ]
+                },
+                "paginationCompleteWhen": "other",
+                "completeExpression": "={{ !Array.isArray($response.body.results) || $response.body.results.length < 100 }}",
+                "limitPagesFetched": true,
+                "maxRequests": 50,
+                "requestInterval": 600
+              }
+            }
+          }
+        },
+        "executeOnce": true
+      },
+      {
+        "id": "n-search",
+        "name": "Guesty: find reservations (v3)",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          660,
+          0
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000,
+        "credentials": {
+          "oAuth2Api": {
+            "id": "SqCYIrjOlnQHzF0u",
+            "name": "Guesty API"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "https://open-api.guesty.com/v1/reservations-v3/search",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "oAuth2Api",
+          "sendQuery": true,
+          "queryParameters": {
+            "parameters": [
+              {
+                "name": "limit",
+                "value": "100"
+              },
+              {
+                "name": "filter[checkIn][gte]",
+                "value": "={{ $('Settings').first().json.searchCheckInFrom }}"
+              },
+              {
+                "name": "filter[checkIn][lte]",
+                "value": "={{ $('Settings').first().json.coverageTo }}"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 120000,
+            "pagination": {
+              "pagination": {
+                "paginationMode": "updateAParameterInEachRequest",
+                "parameters": {
+                  "parameters": [
+                    {
+                      "type": "qs",
+                      "name": "skip",
+                      "value": "={{ $pageCount * 100 }}"
+                    }
+                  ]
+                },
+                "paginationCompleteWhen": "other",
+                "completeExpression": "={{ $response.body.pagination?.hasMore !== true }}",
+                "limitPagesFetched": true,
+                "maxRequests": 400,
+                "requestInterval": 600
+              }
+            }
+          }
+        },
+        "executeOnce": true
+      },
+      {
+        "id": "n-windows",
+        "name": "Long-stay windows",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          880,
+          0
+        ],
+        "parameters": {
+          "jsCode": "// Splits the long-stay search into check-out windows of one month: (start, end], 12 of them,\n// then one open-ended window for anything later. One open-ended search over every check-out\n// after the window sometimes makes Guesty's database time out; one-month windows are quick.\nconst s = $('Settings').first().json\nconst addDays = (iso, n) => {\n  const d = new Date(iso + 'T00:00:00Z')\n  d.setUTCDate(d.getUTCDate() + n)\n  return d.toISOString().slice(0, 10)\n}\nconst addMonths = (iso, n) => {\n  const d = new Date(iso + 'T00:00:00Z')\n  d.setUTCMonth(d.getUTCMonth() + n)\n  return d.toISOString().slice(0, 10)\n}\n\nconst windows = []\nlet start = s.coverageFrom // check-out must be after the window's first day\nfor (let i = 0; i < 12; i++) {\n  const end = addMonths(s.coverageFrom, i + 1)\n  // checkOut > start AND checkOut < end + 1 day, so the windows touch without gaps or overlap.\n  windows.push({ json: { gt: start, lt: addDays(end, 1) } })\n  start = end\n}\nwindows.push({ json: { gt: start, lt: null } })\nreturn windows\n"
+        }
+      },
+      {
+        "id": "n-long",
+        "name": "Guesty: long stays (v1)",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1100,
+          0
+        ],
+        "retryOnFail": true,
+        "maxTries": 5,
+        "waitBetweenTries": 5000,
+        "credentials": {
+          "oAuth2Api": {
+            "id": "SqCYIrjOlnQHzF0u",
+            "name": "Guesty API"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "https://open-api.guesty.com/v1/reservations",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "oAuth2Api",
+          "sendQuery": true,
+          "queryParameters": {
+            "parameters": [
+              {
+                "name": "limit",
+                "value": "100"
+              },
+              {
+                "name": "filters",
+                "value": "={{ JSON.stringify([{ field: 'nightsCount', operator: '$gt', value: $('Settings').first().json.lookbackDays }, { field: 'checkOutDateLocalized', operator: '$gt', value: $json.gt }].concat($json.lt ? [{ field: 'checkOutDateLocalized', operator: '$lt', value: $json.lt }] : [])) }}"
+              },
+              {
+                "name": "fields",
+                "value": "_id status checkInDateLocalized checkOutDateLocalized nightsCount"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 120000,
+            "pagination": {
+              "pagination": {
+                "paginationMode": "updateAParameterInEachRequest",
+                "parameters": {
+                  "parameters": [
+                    {
+                      "type": "qs",
+                      "name": "skip",
+                      "value": "={{ $pageCount * 100 }}"
+                    }
+                  ]
+                },
+                "paginationCompleteWhen": "other",
+                "completeExpression": "={{ !Array.isArray($response.body.results) || $response.body.results.length < 100 }}",
+                "limitPagesFetched": true,
+                "maxRequests": 20,
+                "requestInterval": 600
+              }
+            },
+            "batching": {
+              "batch": {
+                "batchSize": 1,
+                "batchInterval": 700
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "n-keep",
+        "name": "Keep stays in the window",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1320,
+          0
+        ],
+        "parameters": {
+          "jsCode": "// Keeps the reservations whose stay overlaps the settings window and that are real bookings\n// (confirmed or cancelled), then splits their IDs into batches of 100 for the details call.\n// Two searches feed it: by check-in date (v3, the lookback window) and long stays (v1, more\n// nights than the lookback). Any stay that checked in before the lookback window and is still\n// running has more nights than the lookback, so together they find every overlapping stay.\nconst s = $('Settings').first().json\nconst pages = $('Guesty: find reservations (v3)').all().map((i) => i.json)\nconst longPages = $('Guesty: long stays (v1)').all().map((i) => i.json)\n\nconst bad = [...pages, ...longPages].find((p) => !Array.isArray(p.results))\nif (bad) throw new Error('Unexpected answer from Guesty reservations search: ' + JSON.stringify(bad).slice(0, 400))\n\n// Guesty statuses that are bookings. Inquiries, declined, expired, closed, reserved (hold)\n// and awaiting_payment are not bookings yet, so they are left out.\nconst KEEP = new Set(['confirmed', 'checked_in', 'checked_out', 'completed', 'canceled'])\n\nconst statusCounts = {}\nconst kept = new Map()\nlet searched = 0\nlet atLookbackEdge = 0\nfor (const page of pages) {\n  for (const r of page.results) {\n    searched += 1\n    statusCounts[r.status] = (statusCounts[r.status] || 0) + 1\n    if (!KEEP.has(r.status)) continue\n    const checkIn = r.checkInDateLocalized\n    const checkOut = r.checkOutDateLocalized\n    if (!(checkIn <= s.coverageTo && checkOut > s.coverageFrom)) continue\n    if (checkIn === s.searchCheckInFrom) atLookbackEdge += 1\n    kept.set(r.reservationId, r)\n  }\n}\nlet longStays = 0\nfor (const page of longPages) {\n  for (const r of page.results) {\n    if (!KEEP.has(r.status)) continue\n    if (!(r.checkInDateLocalized <= s.coverageTo && r.checkOutDateLocalized > s.coverageFrom)) continue\n    if (!kept.has(r._id)) longStays += 1 // started before the lookback window\n    kept.set(r._id, r)\n  }\n}\n\nconst ids = [...kept.keys()]\nif (ids.length === 0) {\n  throw new Error(`No confirmed or cancelled reservations found for stays ${s.coverageFrom} to ${s.coverageTo} (searched ${searched} reservations)`)\n}\n\nconst batches = []\nfor (let i = 0; i < ids.length; i += 100) {\n  batches.push({ json: { ids: ids.slice(i, i + 100), searched, kept: ids.length, statusCounts, atLookbackEdge, longStaysBeforeLookback: longStays } })\n}\nreturn batches\n"
+        }
+      },
+      {
+        "id": "n-details",
+        "name": "Guesty: reservation details (v1)",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1540,
+          0
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000,
+        "credentials": {
+          "oAuth2Api": {
+            "id": "SqCYIrjOlnQHzF0u",
+            "name": "Guesty API"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "https://open-api.guesty.com/v1/reservations",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "oAuth2Api",
+          "sendQuery": true,
+          "queryParameters": {
+            "parameters": [
+              {
+                "name": "limit",
+                "value": "100"
+              },
+              {
+                "name": "filters",
+                "value": "={{ JSON.stringify([{ field: '_id', operator: '$in', value: $json.ids }]) }}"
+              },
+              {
+                "name": "fields",
+                "value": "_id confirmationCode status checkInDateLocalized checkOutDateLocalized nightsCount createdAt confirmedAt canceledAt cancelledAt lastUpdatedAt source integration.platform listingId guest.address.country guest.nationality money.currency money.fareAccommodationAdjusted"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 120000,
+            "batching": {
+              "batch": {
+                "batchSize": 1,
+                "batchInterval": 700
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "n-missing",
+        "name": "Find missing",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1760,
+          0
+        ],
+        "parameters": {
+          "jsCode": "// Guesty's reservation list hides reservations on listings that are now deactivated, so the\n// batch details call can skip some IDs. This lists them, one item each, to fetch one by one.\n// With none missing it returns one item without an id, and \"Any missing?\" goes straight on.\nconst requested = $('Keep stays in the window').all().flatMap((i) => i.json.ids)\nconst returned = new Set()\nfor (const page of $('Guesty: reservation details (v1)').all().map((i) => i.json)) {\n  if (!Array.isArray(page.results)) throw new Error('Unexpected answer from Guesty reservation details: ' + JSON.stringify(page).slice(0, 400))\n  for (const r of page.results) returned.add(r._id)\n}\nconst missing = requested.filter((id) => !returned.has(id))\nreturn missing.length ? missing.map((id) => ({ json: { id } })) : [{ json: { id: null } }]\n"
+        }
+      },
+      {
+        "id": "n-if",
+        "name": "Any missing?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          1980,
+          0
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "loose",
+              "version": 2
+            },
+            "conditions": [
+              {
+                "id": "has-id",
+                "leftValue": "={{ $json.id }}",
+                "rightValue": "",
+                "operator": {
+                  "type": "string",
+                  "operation": "notEmpty",
+                  "singleValue": true
+                }
+              }
+            ],
+            "combinator": "and"
+          },
+          "looseTypeValidation": true,
+          "options": {}
+        }
+      },
+      {
+        "id": "n-single",
+        "name": "Guesty: fetch missing one by one",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          2200,
+          -140
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000,
+        "credentials": {
+          "oAuth2Api": {
+            "id": "SqCYIrjOlnQHzF0u",
+            "name": "Guesty API"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "={{ 'https://open-api.guesty.com/v1/reservations/' + $json.id }}",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "oAuth2Api",
+          "sendQuery": true,
+          "queryParameters": {
+            "parameters": [
+              {
+                "name": "fields",
+                "value": "_id confirmationCode status checkInDateLocalized checkOutDateLocalized nightsCount createdAt confirmedAt canceledAt cancelledAt lastUpdatedAt source integration.platform listingId guest.address.country guest.nationality money.currency money.fareAccommodationAdjusted"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 120000,
+            "batching": {
+              "batch": {
+                "batchSize": 1,
+                "batchInterval": 700
+              }
+            }
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "n-calreq",
+        "name": "Calendar requests",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          2420,
+          0
+        ],
+        "parameters": {
+          "jsCode": "// Builds the calendar calls: every listing, 100 per call, for the settings window in pieces of\n// at most 31 days. The calendar says which nights were blocked (manual, owner, …): under\n// Guesty's occupancy rule those nights are not bookable.\nconst s = $('Settings').first().json\nconst listingIds = $('Guesty: all listings').all().flatMap((i) => (i.json.results || []).map((l) => l._id))\n\nconst addDays = (iso, n) => {\n  const d = new Date(iso + 'T00:00:00Z')\n  d.setUTCDate(d.getUTCDate() + n)\n  return d.toISOString().slice(0, 10)\n}\nconst chunks = []\nfor (let from = s.coverageFrom; from <= s.coverageTo; from = addDays(from, 31)) {\n  const to = addDays(from, 30) < s.coverageTo ? addDays(from, 30) : s.coverageTo\n  chunks.push({ startDate: from, endDate: to })\n}\n\nconst items = []\nfor (const chunk of chunks) {\n  for (let i = 0; i < listingIds.length; i += 100) {\n    items.push({ json: { listingIds: listingIds.slice(i, i + 100).join(','), count: Math.min(100, listingIds.length - i), ...chunk } })\n  }\n}\nreturn items\n"
+        }
+      },
+      {
+        "id": "n-cal",
+        "name": "Guesty: calendar",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          2640,
+          0
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 5000,
+        "credentials": {
+          "oAuth2Api": {
+            "id": "SqCYIrjOlnQHzF0u",
+            "name": "Guesty API"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "https://open-api.guesty.com/v1/availability-pricing/api/calendar/listings",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "oAuth2Api",
+          "sendQuery": true,
+          "queryParameters": {
+            "parameters": [
+              {
+                "name": "listingIds",
+                "value": "={{ $json.listingIds }}"
+              },
+              {
+                "name": "startDate",
+                "value": "={{ $json.startDate }}"
+              },
+              {
+                "name": "endDate",
+                "value": "={{ $json.endDate }}"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 120000,
+            "batching": {
+              "batch": {
+                "batchSize": 1,
+                "batchInterval": 700
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "n-map",
+        "name": "Map to dashboard rows",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          2860,
+          0
+        ],
+        "parameters": {
+          "jsCode": "// Turns Guesty listings and reservations into rows for the dashboard's villas and reservations\n// tables, checks them against the table rules, and builds one payload for the database step.\nconst s = $('Settings').first().json\n\n// ── Listings ─────────────────────────────────────────────────────────────\nconst listingPages = $('Guesty: all listings').all().map((i) => i.json)\nconst listings = listingPages.flatMap((p) => (Array.isArray(p.results) ? p.results : []))\nconst listingTotal = Number(listingPages[0]?.count)\nif (!listings.length) throw new Error('Guesty returned no listings: ' + JSON.stringify(listingPages[0]).slice(0, 400))\nif (Number.isFinite(listingTotal) && listings.length < listingTotal) {\n  throw new Error(`Only ${listings.length} of ${listingTotal} Guesty listings were fetched, so occupancy would be wrong. Run again.`)\n}\nconst listingById = new Map(listings.map((l) => [l._id, l]))\n\n// ── Reservation details ──────────────────────────────────────────────────\nconst requested = $('Keep stays in the window').all().flatMap((i) => i.json.ids)\nconst requestedSet = new Set(requested)\nconst searchInfo = $('Keep stays in the window').first().json\nconst details = new Map()\nfor (const page of $('Guesty: reservation details (v1)').all().map((i) => i.json)) {\n  if (!Array.isArray(page.results)) throw new Error('Unexpected answer from Guesty reservation details: ' + JSON.stringify(page).slice(0, 400))\n  for (const r of page.results) details.set(r._id, r)\n}\n// Reservations fetched one by one (on deactivated listings). That step runs only when some were missing.\nlet fetchedSingly = 0\nlet singles = []\ntry {\n  singles = $('Guesty: fetch missing one by one').all().map((i) => i.json)\n} catch {\n  singles = []\n}\nfor (const r of singles) {\n  if (r && r._id && requestedSet.has(r._id)) {\n    details.set(r._id, r)\n    fetchedSingly += 1\n  }\n}\nconst unexpected = [...details.keys()].filter((id) => !requestedSet.has(id))\nif (unexpected.length) {\n  // The details call filters by reservation ID. Anything else back means the filter was ignored.\n  throw new Error(`Guesty returned ${unexpected.length} reservations that were not asked for; the ID filter did not work. Nothing was saved.`)\n}\n\n// ── Helpers ──────────────────────────────────────────────────────────────\nconst TEXT_ALLOWED = /[^\\p{L}\\p{N} .&'()\\-]+/gu // the dashboard's filter fields accept only these characters\nconst cleanText = (v, max = 80) => String(v ?? '').replace(TEXT_ALLOWED, ' ').replace(/\\s+/g, ' ').trim().slice(0, max)\nconst isDate = (v) => typeof v === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(v)\nconst dayNumber = (iso) => Date.parse(iso + 'T00:00:00Z') / 86400000\nconst localDate = (iso, timeZone) => {\n  const d = new Date(iso)\n  if (Number.isNaN(d.getTime())) return null\n  return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d)\n}\nconst titleCase = (v) => v.toLowerCase().replace(/\\b\\p{L}/gu, (c) => c.toUpperCase())\n\n// Area = the listing's town (kecamatan); city = its regency (kabupaten), as in the dashboard's existing data.\nconst REGENCY = {\n  ubud: 'Gianyar', tegallalang: 'Gianyar', payangan: 'Gianyar', sukawati: 'Gianyar', gianyar: 'Gianyar', tampaksiring: 'Gianyar',\n  blahbatuh: 'Gianyar', keliki: 'Gianyar', mas: 'Gianyar', canggu: 'Badung', seminyak: 'Badung', uluwatu: 'Badung', bukit: 'Badung',\n  pecatu: 'Badung', ungasan: 'Badung', jimbaran: 'Badung', 'nusa dua': 'Badung', kuta: 'Badung', 'kuta utara': 'Badung',\n  'kuta selatan': 'Badung', legian: 'Badung', kerobokan: 'Badung', 'kerobokan kelod': 'Badung', pererenan: 'Badung', berawa: 'Badung',\n  umalas: 'Badung', mengwi: 'Badung', badung: 'Badung', seseh: 'Badung', cemagi: 'Badung', munggu: 'Badung', 'tanjung benoa': 'Badung',\n  bingin: 'Badung', 'dalung': 'Badung', sanur: 'Denpasar', denpasar: 'Denpasar', tabanan: 'Tabanan', kerambitan: 'Tabanan',\n  kedungu: 'Tabanan', 'tanah lot': 'Tabanan', kediri: 'Tabanan', selemadeg: 'Tabanan', 'nusa penida': 'Klungkung',\n  'nusa lembongan': 'Klungkung', 'nusa ceningan': 'Klungkung', klungkung: 'Klungkung', amed: 'Karangasem', karangasem: 'Karangasem',\n  sidemen: 'Karangasem', candidasa: 'Karangasem', lovina: 'Buleleng', singaraja: 'Buleleng', buleleng: 'Buleleng', munduk: 'Buleleng',\n  kintamani: 'Bangli', bangli: 'Bangli', jembrana: 'Jembrana', medewi: 'Jembrana',\n}\nconst REGENCY_NAMES = new Set(['badung', 'gianyar', 'tabanan', 'klungkung', 'karangasem', 'buleleng', 'bangli', 'jembrana', 'denpasar', 'bali'])\nconst unmappedAreas = {}\nfunction location(listing) {\n  const a = listing.address || {}\n  const full = String(a.full || '')\n  const strip = (v) => titleCase(cleanText(v).replace(/^(kecamatan|kabupaten|kota)\\s+/i, '').replace(/\\s+regency$/i, '').trim())\n  // Town: the address city, unless it is empty or only names the regency or island; then the\n  // \"Kecamatan …\" part of the full address, then the first part of the neighbourhood.\n  let area = strip(a.city || '')\n  if (!area || REGENCY_NAMES.has(area.toLowerCase())) {\n    const kecamatan = full.match(/kecamatan\\s+([\\p{L} ]+?)\\s*(?:,|$)/iu)?.[1]\n    area = (kecamatan && strip(kecamatan)) || area || strip((a.neighborhood || '').split(',')[0]) || 'Unknown'\n  }\n  const kabupaten = full.match(/(?:kabupaten|kota)\\s+([\\p{L} ]+?)\\s*(?:,|$)/iu)?.[1]\n  const city = REGENCY[area.toLowerCase()] || (kabupaten && strip(kabupaten))\n  if (!REGENCY[area.toLowerCase()]) unmappedAreas[area] = (unmappedAreas[area] || 0) + 1\n  return { area, city: city || cleanText(a.state) || 'Unknown' }\n}\n\nconst PLATFORM = {\n  airbnb: 'Airbnb', airbnb2: 'Airbnb', bookingcom: 'Booking.com', 'booking.com': 'Booking.com', expedia: 'Expedia', agoda: 'Agoda',\n  homeaway: 'Vrbo', homeaway2: 'Vrbo', vrbo: 'Vrbo', tripadvisor: 'Tripadvisor', ctrip: 'Trip.com', 'trip.com': 'Trip.com', tripcom: 'Trip.com',\n  homesvillasbymarriott: 'Homes & Villas by Marriott',\n}\nfunction sourceName(r) {\n  const platform = String(r.integration?.platform || '').toLowerCase()\n  if (PLATFORM[platform]) return PLATFORM[platform]\n  const src = String(r.source || '').trim()\n  if (/airbnb/i.test(src)) return 'Airbnb'\n  if (/booking\\.?com/i.test(src)) return 'Booking.com'\n  if (/expedia/i.test(src)) return 'Expedia'\n  if (/agoda/i.test(src)) return 'Agoda'\n  if (/trip\\.?com|ctrip/i.test(src)) return 'Trip.com'\n  const direct = src.match(/^direct(?: booking)?\\s*-\\s*(.+)$/i)\n  if (direct) return cleanText('Direct - ' + titleCase(direct[1]))\n  if (/website|booking engine|bookingengine/i.test(src)) return 'Website'\n  if (!src) return platform === 'manual' ? 'Direct' : 'Unknown'\n  return cleanText(src) || 'Unknown'\n}\n\nconst regionNames = new Intl.DisplayNames(['en'], { type: 'region' })\nconst COUNTRY_FIX = {\n  'taiwan, province of china': 'Taiwan', 'korea, republic of': 'South Korea', 'republic of korea': 'South Korea',\n  'russian federation': 'Russia', 'viet nam': 'Vietnam', 'united states of america': 'United States', usa: 'United States',\n  'iran, islamic republic of': 'Iran', 'hong kong sar china': 'Hong Kong', 'hong kong sar': 'Hong Kong', czechia: 'Czech Republic',\n  'türkiye': 'Turkey', uk: 'United Kingdom', 'great britain': 'United Kingdom',\n}\nconst fromCode = (code) => {\n  try {\n    return /^[a-z]{2}$/i.test(code) ? regionNames.of(code.toUpperCase()) : null\n  } catch {\n    return null\n  }\n}\nfunction guestCountry(guest) {\n  const raw = String(guest?.address?.country || '').trim()\n  const name = raw.length === 2 ? fromCode(raw) : COUNTRY_FIX[raw.toLowerCase()] || raw\n  return cleanText(name || fromCode(String(guest?.nationality || '')) || '') || 'Unknown'\n}\n\n// ── Reservations ─────────────────────────────────────────────────────────\nconst STATUS = { confirmed: 'confirmed', checked_in: 'confirmed', checked_out: 'confirmed', completed: 'confirmed', canceled: 'cancelled' }\nconst rejected = []\nconst reject = (r, reason) => rejected.push({ id: r?.confirmationCode || r?._id || '?', reason })\nconst notes = { bookedAfterCheckIn: 0, cancelDateFromLastUpdate: 0, statusChangedSinceSearch: 0, ownerStaysLeftOut: 0, fetchedSingly }\nconst ownerStays = [] // confirmed owner stays: their nights are blocked, not sold\nconst reservations = new Map()\nconst firstNightByListing = new Map()\n\nfor (const id of requested) {\n  const r = details.get(id)\n  if (!r) {\n    rejected.push({ id, reason: 'Not returned by the Guesty details call' })\n    continue\n  }\n  const status = STATUS[r.status]\n  if (!status) {\n    notes.statusChangedSinceSearch += 1 // e.g. became an inquiry again between the two calls\n    continue\n  }\n  // Owner stays (and owner's guests) are not sales: no revenue, so they are not reservations\n  // here. Their nights are blocked instead (Guesty's rule: owner-blocked days are not bookable).\n  if (/^owner/i.test(String(r.source || ''))) {\n    notes.ownerStaysLeftOut += 1\n    if (status === 'confirmed') ownerStays.push({ listingId: r.listingId, checkIn: r.checkInDateLocalized, checkOut: r.checkOutDateLocalized })\n    continue\n  }\n  const listing = listingById.get(r.listingId)\n  if (!listing) {\n    reject(r, `Listing ${r.listingId} is not in the Guesty listings list`)\n    continue\n  }\n  const tz = listing.timezone || 'Asia/Makassar'\n  const checkIn = r.checkInDateLocalized\n  const checkOut = r.checkOutDateLocalized\n  if (!isDate(checkIn) || !isDate(checkOut) || checkOut <= checkIn) {\n    reject(r, `Invalid stay dates ${checkIn} to ${checkOut}`)\n    continue\n  }\n  const currency = r.money?.currency\n  if (currency !== 'IDR') {\n    reject(r, `Currency ${currency || 'missing'} is not IDR`)\n    continue\n  }\n  // Accommodation fare after discounts and markups, excluding taxes, cleaning and other fees.\n  const revenue = Number(r.money?.fareAccommodationAdjusted)\n  if (!Number.isFinite(revenue) || revenue < 0) {\n    reject(r, `Accommodation revenue is ${r.money?.fareAccommodationAdjusted}`)\n    continue\n  }\n  let bookedAt = localDate(r.confirmedAt || r.createdAt, tz)\n  if (!bookedAt) {\n    reject(r, 'No booking date')\n    continue\n  }\n  if (bookedAt > checkIn) {\n    bookedAt = checkIn // the table requires booked on or before check-in (happens with late manual entries)\n    notes.bookedAfterCheckIn += 1\n  }\n  let cancelledAt = null\n  if (status === 'cancelled') {\n    const when = r.canceledAt || r.cancelledAt\n    if (!when) notes.cancelDateFromLastUpdate += 1\n    cancelledAt = localDate(when || r.lastUpdatedAt || new Date().toISOString(), tz)\n  }\n\n  reservations.set(r._id, {\n    id: 'guesty-' + r._id,\n    external_id: r._id,\n    villa_id: 'guesty-' + listing._id,\n    source: sourceName(r),\n    status,\n    booked_at: bookedAt,\n    check_in: checkIn,\n    check_out: checkOut,\n    nights: dayNumber(checkOut) - dayNumber(checkIn),\n    revenue: Math.round(revenue * 100) / 100,\n    guest_country: guestCountry(r.guest),\n    cancelled_at: cancelledAt,\n  })\n  const first = firstNightByListing.get(listing._id)\n  if (!first || checkIn < first) firstNightByListing.set(listing._id, checkIn)\n}\n\n// ── Villas ───────────────────────────────────────────────────────────────\n// Supply for occupancy = every active Guesty listing (test listings excluded), plus any other\n// listing that has one of the reservations above. A villa counts from the day it was created\n// in Guesty, or from its first stay here if that is earlier.\nconst villaNotes = { studiosAsOneBedroom: 0, nonIdrListings: 0, inactiveWithStay: 0 }\nconst villas = []\nfor (const l of listings) {\n  const hasStay = firstNightByListing.has(l._id)\n  if (!hasStay && (l.active !== true || l.isTest === true)) continue\n  if (hasStay && l.active !== true) villaNotes.inactiveWithStay += 1\n  const listingCurrency = l.prices?.currency\n  if (listingCurrency && listingCurrency !== 'IDR') villaNotes.nonIdrListings += 1\n  let bedrooms = Math.round(Number(l.bedrooms) || 0)\n  if (bedrooms < 1) {\n    bedrooms = 1\n    villaNotes.studiosAsOneBedroom += 1\n  }\n  const created = localDate(l.createdAt, l.timezone || 'Asia/Makassar') || s.coverageFrom\n  const first = firstNightByListing.get(l._id)\n  const { area, city } = location(l)\n  villas.push({\n    id: 'guesty-' + l._id,\n    external_id: l._id,\n    name: String(l.nickname || l.title || l._id).trim().slice(0, 120),\n    bedrooms,\n    city,\n    area,\n    active_from: first && first < created ? first : created,\n  })\n}\n\n// ── Blocked nights (not bookable) ────────────────────────────────────────\n// Guesty's occupancy rule: occupancy = booked days ÷ bookable days, and days with calendar blocks\n// are not bookable. A night counts as blocked when the calendar has a block that is not a guest\n// booking (m manual, o owner, ic iCal, sr smart rule, bd blocked by default, pt preparation time,\n// an advance notice, bw booking window, abl annual limit, a allotment), or an owner stay books it.\n// Nights booked by guests, available nights and \"reserved\" holds stay bookable.\nconst addDays = (iso, n) => {\n  const d = new Date(iso + 'T00:00:00Z')\n  d.setUTCDate(d.getUTCDate() + n)\n  return d.toISOString().slice(0, 10)\n}\nconst savedListings = new Set(villas.map((v) => v.external_id))\nconst blockedMap = new Map() // \"listingId|date\" -> Set of block keys\nconst addBlock = (listingId, date, key) => {\n  const k = listingId + '|' + date\n  if (!blockedMap.has(k)) blockedMap.set(k, new Set())\n  blockedMap.get(k).add(key)\n}\nconst calendarListings = new Set()\nlet calendarDays = 0\nfor (const page of $('Guesty: calendar').all().map((i) => i.json)) {\n  const days = page?.data?.days\n  if (!Array.isArray(days)) throw new Error('Unexpected answer from Guesty calendar: ' + JSON.stringify(page).slice(0, 400))\n  for (const d of days) {\n    if (!savedListings.has(d.listingId) || d.date < s.coverageFrom || d.date > s.coverageTo) continue\n    calendarDays += 1\n    calendarListings.add(d.listingId)\n    const keys = Object.entries(d.blocks || {}).filter(([, v]) => v === true).map(([k]) => k)\n    const ownerBooking = keys.includes('o') || /^owner/i.test(String(d.reservation?.source || ''))\n    if (d.status === 'booked' && !ownerBooking) continue // sold to a guest\n    const blockKeys = keys.filter((k) => k !== 'b' && k !== 'r')\n    if (ownerBooking && !blockKeys.includes('o')) blockKeys.push('o')\n    if (!blockKeys.length && d.status === 'unavailable') blockKeys.push('u') // unavailable without a stated reason\n    for (const k of blockKeys) addBlock(d.listingId, d.date, k)\n  }\n}\n// Owner stays from the reservations too, in case a calendar day shows one only as \"booked\".\nfor (const o of ownerStays) {\n  if (!savedListings.has(o.listingId)) continue\n  for (let date = o.checkIn > s.coverageFrom ? o.checkIn : s.coverageFrom; date < o.checkOut && date <= s.coverageTo; date = addDays(date, 1)) {\n    addBlock(o.listingId, date, 'o')\n  }\n}\nconst blockedNights = [...blockedMap.entries()].map(([k, set]) => {\n  const [listingId, night] = k.split('|')\n  return { villa_id: 'guesty-' + listingId, night, reason: [...set].sort().join('+').slice(0, 40) }\n})\nconst windowDays = dayNumber(s.coverageTo) - dayNumber(s.coverageFrom) + 1\nconst villasWithoutCalendar = villas.filter((v) => !calendarListings.has(v.external_id)).map((v) => v.name)\nif (villasWithoutCalendar.length > villas.length * 0.05) {\n  throw new Error(`No calendar for ${villasWithoutCalendar.length} of ${villas.length} villas, so occupancy would be wrong. Nothing was saved.`)\n}\n\nconst rows = [...reservations.values()]\nconst tally = (key) => Object.fromEntries(Object.entries(rows.reduce((m, r) => ((m[r[key]] = (m[r[key]] || 0) + 1), m), {})).sort((a, b) => b[1] - a[1]))\n\nconst payload = {\n  coverage_from: s.coverageFrom,\n  coverage_to: s.coverageTo,\n  search_check_in_from: s.searchCheckInFrom,\n  started_at: s.startedAt,\n  listings_fetched: listings.length,\n  reservations_fetched: requested.length,\n  villas,\n  reservations: rows,\n  blocked_nights: blockedNights,\n  rejected_count: rejected.length,\n  rejected: rejected.slice(0, 50),\n}\n\nreturn [\n  {\n    json: {\n      summary: {\n        window: `${s.coverageFrom} to ${s.coverageTo}`,\n        listingsFetched: listings.length,\n        villasToSave: villas.length,\n        reservationsSearched: searchInfo.searched,\n        searchStatusCounts: searchInfo.statusCounts,\n        staysOverlappingWindow: requested.length,\n        reservationsToSave: rows.length,\n        confirmed: rows.filter((r) => r.status === 'confirmed').length,\n        cancelled: rows.filter((r) => r.status === 'cancelled').length,\n        rejected: rejected.length,\n        checkedInOnFirstSearchDay: searchInfo.atLookbackEdge,\n        longStaysBeforeLookback: searchInfo.longStaysBeforeLookback,\n        longestStayNights: rows.reduce((m, r) => Math.max(m, r.nights), 0),\n        calendarDays: `${calendarDays} of ${villas.length * windowDays} villa-nights`,\n        blockedNights: blockedNights.length,\n        blockedByReason: blockedNights.reduce((m, b) => ((m[b.reason] = (m[b.reason] || 0) + 1), m), {}),\n        villasWithoutCalendar,\n        sources: tally('source'),\n        countries: tally('guest_country'),\n        unmappedAreas,\n        notes: { ...notes, ...villaNotes },\n      },\n      payload: JSON.stringify(payload),\n    },\n  },\n]\n"
+        }
+      },
+      {
+        "id": "n-save",
+        "name": "Save to dashboard DB",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.6,
+        "position": [
+          3080,
+          0
+        ],
+        "credentials": {
+          "postgres": {
+            "id": "villaPgReadWrite",
+            "name": "Villa Dashboard Postgres (read-write)"
+          }
+        },
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "-- One statement = one transaction: villas, reservations, blocked nights and the sync record are saved together or not at all.\n-- $1 is the payload built by \"Map to dashboard rows\". Rows are tagged external_source = 'guesty',\n-- which keeps them apart from the dummy data; the dashboard uses them only for the covered dates.\nWITH p AS (\n  SELECT $1::jsonb AS j\n),\nvin AS (\n  SELECT x.* FROM p, jsonb_to_recordset(p.j -> 'villas')\n    AS x(id text, external_id text, name text, bedrooms int, city text, area text, active_from date)\n),\nvup AS (\n  INSERT INTO villas AS v (id, name, bedrooms, city, area, active_from, active_to, currency, external_source, external_id)\n  SELECT id, name, bedrooms, city, area, active_from, NULL, 'IDR', 'guesty', external_id FROM vin\n  ON CONFLICT (external_source, external_id) DO UPDATE\n    SET name = EXCLUDED.name, bedrooms = EXCLUDED.bedrooms, city = EXCLUDED.city, area = EXCLUDED.area,\n        active_from = LEAST(v.active_from, EXCLUDED.active_from), active_to = NULL, updated_at = now()\n    WHERE (v.name, v.bedrooms, v.city, v.area) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.bedrooms, EXCLUDED.city, EXCLUDED.area)\n       OR v.active_to IS NOT NULL OR EXCLUDED.active_from < v.active_from\n  RETURNING (xmax = 0) AS ins\n),\nrin AS (\n  SELECT x.* FROM p, jsonb_to_recordset(p.j -> 'reservations')\n    AS x(id text, external_id text, villa_id text, source text, status text, booked_at date, check_in date, check_out date,\n         nights int, revenue numeric, guest_country text, cancelled_at date)\n),\nrup AS (\n  INSERT INTO reservations AS r (id, villa_id, source, status, booked_at, check_in, check_out, nights, revenue, currency,\n                                 guest_country, cancelled_at, external_source, external_id)\n  SELECT id, villa_id, source, status, booked_at, check_in, check_out, nights, revenue, 'IDR', guest_country, cancelled_at, 'guesty', external_id\n    FROM rin\n  ON CONFLICT (external_source, external_id) DO UPDATE\n    SET villa_id = EXCLUDED.villa_id, source = EXCLUDED.source, status = EXCLUDED.status, booked_at = EXCLUDED.booked_at,\n        check_in = EXCLUDED.check_in, check_out = EXCLUDED.check_out, nights = EXCLUDED.nights, revenue = EXCLUDED.revenue,\n        guest_country = EXCLUDED.guest_country, cancelled_at = EXCLUDED.cancelled_at, updated_at = now()\n    WHERE (r.villa_id, r.source, r.status, r.booked_at, r.check_in, r.check_out, r.revenue, r.guest_country, r.cancelled_at)\n          IS DISTINCT FROM\n          (EXCLUDED.villa_id, EXCLUDED.source, EXCLUDED.status, EXCLUDED.booked_at, EXCLUDED.check_in, EXCLUDED.check_out,\n           EXCLUDED.revenue, EXCLUDED.guest_country, EXCLUDED.cancelled_at)\n  RETURNING (xmax = 0) AS ins\n),\n-- Guesty reservations saved by an earlier run for these dates that Guesty no longer lists as a\n-- booking here (declined, dates moved, deleted). Only rows this run searched for are touched.\nrdel AS (\n  DELETE FROM reservations d\n   USING p\n   WHERE d.external_source = 'guesty'\n     AND d.check_in <= (p.j ->> 'coverage_to')::date\n     AND d.check_out > (p.j ->> 'coverage_from')::date\n     AND d.check_in >= (p.j ->> 'search_check_in_from')::date\n     AND d.external_id NOT IN (SELECT external_id FROM rin)\n  RETURNING 1\n),\n-- Blocked (not bookable) nights for the window: save this run's set, drop older ones it no longer has.\nbin AS (\n  SELECT x.* FROM p, jsonb_to_recordset(COALESCE(p.j -> 'blocked_nights', '[]'::jsonb)) AS x(villa_id text, night date, reason text)\n),\nbup AS (\n  INSERT INTO villa_blocked_nights AS b (villa_id, night, reason)\n  SELECT villa_id, night, reason FROM bin\n  ON CONFLICT (villa_id, night) DO UPDATE SET reason = EXCLUDED.reason WHERE b.reason IS DISTINCT FROM EXCLUDED.reason\n  RETURNING 1\n),\nbdel AS (\n  DELETE FROM villa_blocked_nights d\n   USING p\n   WHERE d.night BETWEEN (p.j ->> 'coverage_from')::date AND (p.j ->> 'coverage_to')::date\n     AND d.villa_id IN (SELECT id FROM villas WHERE external_source = 'guesty')\n     AND NOT EXISTS (SELECT 1 FROM bin WHERE bin.villa_id = d.villa_id AND bin.night = d.night)\n  RETURNING 1\n),\nrun AS (\n  INSERT INTO sync_runs (provider, mode, trigger, status, started_at, finished_at, listings_fetched, reservations_fetched,\n                         inserted, updated, unchanged, rejected, errors, coverage_from, coverage_to)\n  SELECT 'guesty', 'live', 'manual',\n         CASE WHEN (p.j ->> 'rejected_count')::int > 0 THEN 'partial' ELSE 'succeeded' END,\n         (p.j ->> 'started_at')::timestamptz, now(),\n         (p.j ->> 'listings_fetched')::int, (p.j ->> 'reservations_fetched')::int,\n         (SELECT count(*) FILTER (WHERE ins) FROM vup) + (SELECT count(*) FILTER (WHERE ins) FROM rup),\n         (SELECT count(*) FILTER (WHERE NOT ins) FROM vup) + (SELECT count(*) FILTER (WHERE NOT ins) FROM rup),\n         jsonb_array_length(p.j -> 'villas') + jsonb_array_length(p.j -> 'reservations') - (SELECT count(*) FROM vup) - (SELECT count(*) FROM rup),\n         (p.j ->> 'rejected_count')::int,\n         p.j -> 'rejected',\n         (p.j ->> 'coverage_from')::date, (p.j ->> 'coverage_to')::date\n    FROM p\n  RETURNING id, status, coverage_from, coverage_to, inserted, updated, unchanged, rejected\n)\nSELECT run.id AS sync_run_id, run.status, run.coverage_from::text, run.coverage_to::text,\n       (SELECT count(*) FILTER (WHERE ins) FROM vup) AS villas_inserted,\n       (SELECT count(*) FILTER (WHERE NOT ins) FROM vup) AS villas_updated,\n       (SELECT count(*) FILTER (WHERE ins) FROM rup) AS reservations_inserted,\n       (SELECT count(*) FILTER (WHERE NOT ins) FROM rup) AS reservations_updated,\n       (SELECT count(*) FROM rdel) AS reservations_removed,\n       (SELECT count(*) FROM bin) AS blocked_nights,\n       (SELECT count(*) FROM bup) AS blocked_nights_written,\n       (SELECT count(*) FROM bdel) AS blocked_nights_removed,\n       run.unchanged, run.rejected\n  FROM run;\n",
+          "options": {
+            "queryReplacement": "={{ [$json.payload] }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Run manually": {
+        "main": [
+          [
+            {
+              "node": "Settings",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Settings": {
+        "main": [
+          [
+            {
+              "node": "Guesty: all listings",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Guesty: all listings": {
+        "main": [
+          [
+            {
+              "node": "Guesty: find reservations (v3)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Guesty: find reservations (v3)": {
+        "main": [
+          [
+            {
+              "node": "Long-stay windows",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Long-stay windows": {
+        "main": [
+          [
+            {
+              "node": "Guesty: long stays (v1)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Guesty: long stays (v1)": {
+        "main": [
+          [
+            {
+              "node": "Keep stays in the window",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Keep stays in the window": {
+        "main": [
+          [
+            {
+              "node": "Guesty: reservation details (v1)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Guesty: reservation details (v1)": {
+        "main": [
+          [
+            {
+              "node": "Find missing",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Find missing": {
+        "main": [
+          [
+            {
+              "node": "Any missing?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Any missing?": {
+        "main": [
+          [
+            {
+              "node": "Guesty: fetch missing one by one",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Calendar requests",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Guesty: fetch missing one by one": {
+        "main": [
+          [
+            {
+              "node": "Calendar requests",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Calendar requests": {
+        "main": [
+          [
+            {
+              "node": "Guesty: calendar",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Guesty: calendar": {
+        "main": [
+          [
+            {
+              "node": "Map to dashboard rows",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Map to dashboard rows": {
+        "main": [
+          [
+            {
+              "node": "Save to dashboard DB",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {}
+  }
+]

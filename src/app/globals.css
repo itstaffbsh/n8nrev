@@ -1,0 +1,51 @@
+@import 'tailwindcss';
+
+/* Design tokens: black analytics theme with a light-blue accent (see docs/UI.md). */
+@theme {
+  --font-sans: Arial, Helvetica, sans-serif;
+
+  --color-page: #000000;
+  --color-surface: #0d0d0d;
+  --color-surface-2: #161616;
+  --color-line: #262626;
+  --color-line-strong: #3a3a3a;
+
+  --color-ink: #efefef;
+  --color-ink-muted: #9c9c9c;
+  --color-ink-faint: #6b6b6b;
+
+  /* UI accent (borders, active nav, table headers). Not used for chart data. */
+  --color-accent: #8ab4f8;
+  --color-accent-strong: #6d9eeb;
+
+  /* Status: always paired with an arrow icon, never color alone. */
+  --color-good: #53c556;
+  --color-bad: #eb6263;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background: var(--color-page);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Native date inputs: show the calendar icon in light ink on dark backgrounds. */
+input[type='date']::-webkit-calendar-picker-indicator {
+  filter: invert(0.8);
+  cursor: pointer;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Recharts: hide the default focus rectangle; keyboard focus is shown on the wrapper. */
+.recharts-wrapper:focus,
+.recharts-surface:focus {
+  outline: none;
+}
