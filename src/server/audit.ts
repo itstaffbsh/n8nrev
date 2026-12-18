@@ -18,6 +18,8 @@ export type AuditAction =
   | 'user.access_changed'
   | 'user.deactivated'
   | 'user.reactivated'
+  | 'user.deleted'
+  | 'user.password_reset'
   | 'user.password_reset_link'
   | 'forecast.generated'
   | 'forecast.adjusted'

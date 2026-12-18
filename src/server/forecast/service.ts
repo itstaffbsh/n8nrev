@@ -174,8 +174,8 @@ async function getTimeline(db: Queryable, forecastId: string): Promise<TimelineI
     [forecastId],
   )
   const comments = await db.query<{ id: string; body: string; actor: string; at: Date }>(
-    `SELECT c.id, c.body, u.name AS actor, c.created_at AS at
-       FROM forecast_comments c JOIN users u ON u.id = c.author_id WHERE c.forecast_id = $1`,
+    `SELECT c.id, c.body, COALESCE(u.name, 'Deleted user') AS actor, c.created_at AS at
+       FROM forecast_comments c LEFT JOIN users u ON u.id = c.author_id WHERE c.forecast_id = $1`,
     [forecastId],
   )
   return [

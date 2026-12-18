@@ -17,6 +17,8 @@ const LABELS: Record<string, string> = {
   'user.access_changed': 'Changed area access',
   'user.deactivated': 'Deactivated user',
   'user.reactivated': 'Reactivated user',
+  'user.deleted': 'Deleted user',
+  'user.password_reset': 'Reset user password',
   'user.password_reset_link': 'Created password link',
   'forecast.generated': 'Generated forecast',
   'forecast.adjusted': 'Adjusted forecast',
