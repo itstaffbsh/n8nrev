@@ -38,7 +38,7 @@ export async function listAudit(db: Queryable, q: AuditQuery): Promise<AuditEntr
     `SELECT a.id::int AS id, a.occurred_at AS "occurredAt", a.actor_id AS "actorId", u.name AS "actorName", a.actor_email AS "actorEmail",
             a.action, a.target_type AS "targetType", a.target_id AS "targetId",
             CASE a.target_type
-              WHEN 'user' THEN (SELECT t.name FROM users t WHERE t.id::text = a.target_id)
+              WHEN 'user' THEN COALESCE((SELECT t.name FROM users t WHERE t.id::text = a.target_id), a.details->>'name', a.details->>'email')
               WHEN 'forecast' THEN (SELECT to_char(f.target_month, 'FMMonth YYYY') FROM forecasts f WHERE f.id::text = a.target_id)
             END AS "targetLabel",
             a.details, a.ip

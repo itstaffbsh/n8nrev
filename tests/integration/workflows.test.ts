@@ -3,11 +3,12 @@ import { editValuesSchema } from '@/lib/forecast/schemas'
 import type { ForecastValues } from '@/lib/forecast/types'
 import type { SessionUser } from '@/server/auth/session'
 import { createSession, validateSessionToken } from '@/server/auth/session'
+import { verifyPassword } from '@/server/auth/password'
 import { readPerformanceData } from '@/server/data/repository'
 import { openDatabase, type Db } from '@/server/db/client'
 import { applyWorkflowAction, changeValues, generateForecast } from '@/server/forecast/service'
 import { runPriceLabsSync } from '@/server/integrations/pricelabs/sync'
-import { createUser, updateUser } from '@/server/users/service'
+import { createUser, deleteUser, getUser, resetUserPassword, updateUser } from '@/server/users/service'
 
 /**
  * End-to-end business rules against a real (in-memory) PostgreSQL: the same migrations and
@@ -146,6 +147,60 @@ describe('user management', () => {
     expect(await validateSessionToken(db, token)).not.toBeNull()
     await updateUser(db, users.admin!, viewer.id, { status: 'deactivated' }, null)
     expect(await validateSessionToken(db, token)).toBeNull()
+  })
+
+  it('supports direct password creation, email editing, direct password reset, and permanent deletion', async () => {
+    // Direct password creation
+    const created = await createUser(
+      db,
+      users.superadmin!,
+      { email: 'direct.user@example.com', name: 'Direct User', role: 'analyst', areaAccess: null, password: 'Initial-Pass-2026!' },
+      null,
+    )
+    expect(created.setupPath).toBeNull()
+    const [row1] = await db.query<{ hash: string | null }>(`SELECT password_hash AS hash FROM users WHERE id = $1`, [created.userId])
+    expect(row1?.hash).toBeTruthy()
+    expect(await verifyPassword('Initial-Pass-2026!', row1!.hash!)).toBe(true)
+
+    // Email editing + duplicate email rejection
+    await expectApiError(updateUser(db, users.superadmin!, created.userId, { email: 'admin@example.com' }, null), 409)
+    const renamed = await updateUser(db, users.superadmin!, created.userId, { name: 'Direct Renamed', email: 'renamed.user@example.com' }, null)
+    expect(renamed.email).toBe('renamed.user@example.com')
+
+    // Lock account & create an active session, then directly reset password
+    await db.query(`UPDATE users SET failed_login_count = 5, locked_until = now() + interval '15 minutes' WHERE id = $1`, [created.userId])
+    const sessionToken = await createSession(db, created.userId, { ip: null, userAgent: null })
+    expect(await validateSessionToken(db, sessionToken)).not.toBeNull()
+
+    // Admin cannot reset another Admin's password, but can reset an Analyst's password
+    await expectApiError(resetUserPassword(db, users.admin!, users.superadmin!.id, 'Strong-Pass-999!', null), 403)
+    await expectApiError(resetUserPassword(db, users.admin!, created.userId, 'renamed.user12345', null), 400)
+
+    const afterReset = await resetUserPassword(db, users.admin!, created.userId, 'Reset-Strong-2026!', null)
+    expect(afterReset.lockedUntil).toBeNull()
+    expect(await validateSessionToken(db, sessionToken)).toBeNull()
+    const [row2] = await db.query<{ hash: string | null }>(`SELECT password_hash AS hash FROM users WHERE id = $1`, [created.userId])
+    expect(await verifyPassword('Reset-Strong-2026!', row2!.hash!)).toBe(true)
+
+    // Permanent deletion: blocks self-delete, role escalation, and deleting the last active super admin
+    await expectApiError(deleteUser(db, users.superadmin!, users.superadmin!.id, null), 400)
+    await expectApiError(deleteUser(db, users.admin!, users.superadmin!.id, null), 403)
+
+    // Attach a forecast comment authored by this user to confirm FK ON DELETE SET NULL keeps comments intact
+    const [fc] = await db.query<{ id: string }>(`SELECT id FROM forecasts LIMIT 1`)
+    await db.query(`INSERT INTO forecast_comments (forecast_id, author_id, body) VALUES ($1, $2, 'Comment before delete')`, [fc!.id, created.userId])
+
+    const del = await deleteUser(db, users.admin!, created.userId, null)
+    expect(del).toEqual({ deleted: true, id: created.userId })
+    expect(await getUser(db, created.userId)).toBeNull()
+
+    const [comment] = await db.query<{ author_id: string | null }>(`SELECT author_id FROM forecast_comments WHERE body = 'Comment before delete'`)
+    expect(comment?.author_id).toBeNull()
+
+    const auditActions = (
+      await db.query<{ action: string }>(`SELECT action FROM audit_log WHERE target_id = $1 ORDER BY id`, [created.userId])
+    ).map((r) => r.action)
+    expect(auditActions).toEqual(['user.created', 'user.updated', 'user.password_reset', 'user.deleted'])
   })
 })
 
